@@ -1,0 +1,19 @@
+TSIS #01 — Demo & Launch Details
+=================================
+
+Public HTTPS URL:
+[PENDING DEPLOY — e.g., https://yourstudentid.freedev.app/]
+
+Final Commit Identifier:
+[PENDING COMMIT — run: git rev-parse HEAD]
+
+Launch Date:
+[PENDING DEPLOY — YYYY-MM-DD]
+
+Authentication / Test Credentials:
+None required. The website operates without user login; Supabase uses public "anon" Row Level Security (RLS) policies (read-only SELECT for published profile/entries, insert-only INSERT for contact_messages).
+
+Known Limitations:
+1. Supabase credentials in js/supabase-config.js must be populated before live database reads/writes work (otherwise the site falls back to js/i18n.js and mailto:).
+2. No built-in admin dashboard on the static site; owner updates content via Supabase Table Editor or SQL Editor.
+3. Free-tier InfinityFree hosting may have initial SSL propagation delay and does not support Node/build pipelines natively (handled by keeping the site 100% static HTML/CSS/JS).

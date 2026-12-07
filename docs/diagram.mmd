@@ -1,0 +1,17 @@
+flowchart LR
+  Visitor[Visitor browser] --> Page[Static HTML page]
+  Page --> CSS[Shared style.css]
+  Page --> I18N[i18n.js\nFallback data + KK/RU/EN dictionaries]
+  Page --> SupaCfg[supabase-config.js\nPublic URL + anon key]
+  Page --> Supa[supabase.js\nPublic REST client]
+  Page --> App[app.js\nShared behavior]
+  App --> I18N
+  App --> Supa
+  Supa --> SupaCfg
+  Supa --> SupaDB[(Supabase PostgreSQL\nRLS anon read + insert)]
+  App --> DOM[Localized accessible DOM]
+  App --> Storage[(localStorage\nLanguage + theme)]
+  App --> URL[URL lang parameter]
+  App --> Mail[Visitor email application\nmailto fallback]
+  HTAccess[.htaccess] --> HTTPS[HTTPS redirect]
+  HTAccess --> NotFound[404.html]

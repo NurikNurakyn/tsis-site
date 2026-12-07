@@ -1,0 +1,36 @@
+sequenceDiagram
+  actor Visitor
+  participant Page as HTML Page (education/portfolio/plans/contact)
+  participant App as js/app.js
+  participant Supa as js/supabase.js
+  participant DB as Supabase REST API (anon + RLS)
+  participant Local as js/i18n.js (Fallback)
+
+  Visitor->>Page: Open page or switch KK/RU/EN
+  Page->>App: Initialize / switchLanguage(lang)
+  alt SUPABASE_CONFIG is set
+    App->>Supa: fetchPublicProfile(lang)
+    alt First request in session
+      Supa->>DB: GET site_profile & site_entries (anon key, 8s timeout)
+      DB-->>Supa: 200 OK JSON (public rows)
+    else Cached in memory
+      Supa-->>App: Project cached rows for lang
+    end
+    App-->>Page: Render DOM with textContent
+  else Config empty or network error
+    App->>Local: Read SITE.profile
+    App-->>Page: Render local fallback
+  end
+
+  opt Visitor submits Contact Form
+    Visitor->>App: Submit name, email, message
+    App->>App: Validate lengths & email format
+    alt Supabase configured
+      App->>Supa: submitContactMessage(payload)
+      Supa->>DB: POST contact_messages (INSERT-only RLS)
+      DB-->>Supa: 201 Created
+      App-->>Visitor: Show localized confirmation
+    else Fallback
+      App-->>Visitor: Open mailto: draft
+    end
+  end

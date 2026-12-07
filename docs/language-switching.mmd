@@ -1,0 +1,14 @@
+sequenceDiagram
+  actor Visitor
+  participant Page as Current static page
+  participant App as app.js
+  participant Dict as i18n.js
+  participant Storage as localStorage
+  Visitor->>Page: Activate KK, RU, or EN
+  Page->>App: Language button click
+  App->>Dict: Request selected dictionary
+  Dict-->>App: Complete translation set
+  App->>Page: Update text, html lang, title, metadata, labels
+  App->>Storage: Persist selected language
+  App->>Page: Replace ?lang= value without navigation
+  Note over Page: The visitor remains on the same page.
