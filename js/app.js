@@ -21,7 +21,9 @@
   };
 
   const supportedLangs = ["kk", "ru", "en"];
-  const urlLang = new URLSearchParams(location.search).get("lang");
+  const params = new URLSearchParams(location.search);
+  const urlLang = params.get("lang");
+  const requestedUser = (params.get("user") || "").trim().toLowerCase();
   const navLang = (navigator.language || "").slice(0, 2);
   let lang = supportedLangs.includes(urlLang)
     ? urlLang
@@ -33,16 +35,30 @@
 
   const t = (path) => path.split(".").reduce((acc, part) => acc && acc[part], site[lang]);
 
-  function applyContactMode() {
-    if (!supa || !supa.isConfigured()) return;
-    const noRecip = doc.querySelector("[data-no-recipient]");
-    if (noRecip) noRecip.hidden = true;
-    const hint = doc.querySelector("[data-i18n='contact.formHint']");
-    if (hint) hint.textContent = t("contact.formHintSupabase");
-    const submitBtn = doc.querySelector("#contact-form button[type='submit']");
-    if (submitBtn) submitBtn.textContent = t("contact.submitSupabase");
-    const privacy = doc.querySelector("[data-i18n='contact.privacyText']");
-    if (privacy) privacy.textContent = t("contact.privacyTextSupabase");
+  function mapErrorKey(err) {
+    const msg = String((err && err.message) || "");
+    if (msg.includes("USERNAME_TAKEN")) return "account.errTaken";
+    if (msg.includes("INVALID_CREDENTIALS")) return "account.errCreds";
+    if (msg.includes("INVALID_NAME")) return "account.errName";
+    if (msg.includes("INVALID_USERNAME")) return "account.errUsername";
+    if (msg.includes("INVALID_PASSWORD")) return "account.errPassword";
+    if (msg.includes("INVALID_EMAIL")) return "account.errEmail";
+    if (msg.includes("INVALID_LINK")) return "account.errLink";
+    if (msg.includes("INVALID_TITLE")) return "account.errTitle";
+    return "account.errGeneric";
+  }
+
+  function propagateUserParam() {
+    if (!requestedUser) return;
+    doc.querySelectorAll(".nav-links a, .brand, .nav-card").forEach((a) => {
+      const href = a.getAttribute("href");
+      if (!href || href.startsWith("http") || href.startsWith("mailto:") || href === "account.html") return;
+      try {
+        const u = new URL(href, location.href);
+        u.searchParams.set("user", requestedUser);
+        a.setAttribute("href", u.pathname.split("/").pop() + u.search);
+      } catch {}
+    });
   }
 
   function renderProfile() {
@@ -99,6 +115,11 @@
       });
     });
 
+    if (page === "home" && profile.displayName) {
+      const eyebrow = doc.querySelector(".home-hero .eyebrow");
+      if (eyebrow) eyebrow.textContent = `${t("home.hello")} · ${profile.displayName}`;
+    }
+
     const portfolioEmpty = doc.querySelector("[data-portfolio-empty]");
     if (portfolioEmpty) {
       portfolioEmpty.hidden = ["projects", "achievements", "extracurriculars", "hobbies"].some(
@@ -117,20 +138,40 @@
         Array.isArray(profile[key]) ? profile[key].length : profile[key]
       );
     }
-    const noRecip = doc.querySelector("[data-no-recipient]");
-    if (noRecip) {
-      noRecip.hidden = Boolean(profile.email) || Boolean(supa && supa.isConfigured());
+  }
+
+  function renderProfilesDirectory(list) {
+    const dirEl = doc.querySelector("#profiles-directory");
+    const emptyEl = doc.querySelector("#profiles-empty");
+    if (!dirEl) return;
+    dirEl.replaceChildren();
+    if (!Array.isArray(list) || list.length === 0) {
+      if (emptyEl) emptyEl.hidden = false;
+      return;
     }
+    if (emptyEl) emptyEl.hidden = true;
+    list.forEach((p) => {
+      const li = doc.createElement("li");
+      const a = doc.createElement("a");
+      a.href = `index.html?user=${encodeURIComponent(p.username)}`;
+      a.textContent = p.display_name ? `${p.display_name} (@${p.username})` : `@${p.username}`;
+      li.append(a);
+      dirEl.append(li);
+    });
   }
 
   async function syncFromSupabase() {
-    if (!supa || !supa.isConfigured()) return;
-    if (page === "home" || page === "notfound") return;
+    if (!supa || !supa.isConfigured() || page === "notfound" || page === "account") return;
     try {
-      const remoteProfile = await supa.fetchPublicProfile(lang);
+      const tasks = [supa.fetchPublicProfile(lang, requestedUser)];
+      if (page === "home") tasks.push(supa.listPublicProfiles());
+      const [remoteProfile, directory] = await Promise.all(tasks);
       if (remoteProfile) {
         site.profile = remoteProfile;
         renderProfile();
+      }
+      if (page === "home" && directory) {
+        renderProfilesDirectory(directory);
       }
     } catch (err) {
       console.warn("Supabase sync skipped:", err);
@@ -166,32 +207,373 @@
     if (!storage.get("site-theme")) updateThemeButton();
   });
 
-  const form = doc.querySelector("#contact-form");
-  let formSubmitted = false;
-  let formStatusKey = "";
+  // Account page state & handlers
+  let authMode = "login";
+  let authStatusKey = "";
+  let profileStatusKey = "";
+  let entryStatusKey = "";
+  let editLang = lang;
+  let draftProfile = null;
+  let myEntries = [];
 
-  function setFieldError(input, msgKey) {
-    const errEl = doc.querySelector(`[data-error-for="${input.id}"]`);
-    input.setAttribute("aria-invalid", msgKey ? "true" : "false");
-    if (errEl) errEl.textContent = msgKey ? t(msgKey) : "";
-    return !msgKey;
+  function syncDraftFromInputs() {
+    if (!draftProfile) return;
+    const val = (id) => (doc.querySelector(id)?.value || "").trim();
+    draftProfile.display_name = val("#prof-name");
+    draftProfile.university = Boolean(doc.querySelector("#prof-kbtu")?.checked);
+    draftProfile[`major_${editLang}`] = val("#prof-major");
+    draftProfile[`year_${editLang}`] = val("#prof-year");
+    draftProfile[`school_${editLang}`] = val("#prof-school");
+    draftProfile[`plans_${editLang}`] = val("#prof-plans");
+    draftProfile.email = val("#prof-email");
+    draftProfile.linkedin = val("#prof-linkedin");
+    draftProfile.github = val("#prof-github");
   }
 
-  function validateField(input) {
-    const val = input.value.trim();
-    if (input.id === "name") {
-      return setFieldError(input, val.length < 2 || val.length > 80 ? "contact.requiredName" : "");
+  function fillProfileInputs() {
+    if (!draftProfile) return;
+    const set = (id, v) => {
+      const el = doc.querySelector(id);
+      if (el) el.value = v || "";
+    };
+    set("#prof-name", draftProfile.display_name);
+    const kbtuEl = doc.querySelector("#prof-kbtu");
+    if (kbtuEl) kbtuEl.checked = draftProfile.university !== false;
+    set("#prof-major", draftProfile[`major_${editLang}`]);
+    set("#prof-year", draftProfile[`year_${editLang}`]);
+    set("#prof-school", draftProfile[`school_${editLang}`]);
+    set("#prof-plans", draftProfile[`plans_${editLang}`]);
+    set("#prof-email", draftProfile.email);
+    set("#prof-linkedin", draftProfile.linkedin);
+    set("#prof-github", draftProfile.github);
+    doc.querySelectorAll("[data-edit-lang]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.editLang === editLang));
+    });
+  }
+
+  function renderMyEntries() {
+    const listEl = doc.querySelector("#my-entries-list");
+    const emptyEl = doc.querySelector("#my-entries-empty");
+    if (!listEl) return;
+    listEl.replaceChildren();
+    if (emptyEl) emptyEl.hidden = myEntries.length > 0;
+    const catMap = {
+      subjects: "account.catSubjects",
+      projects: "account.catProjects",
+      achievements: "account.catAchievements",
+      extracurriculars: "account.catExtracurriculars",
+      hobbies: "account.catHobbies"
+    };
+    myEntries.forEach((row) => {
+      const li = doc.createElement("li");
+      li.className = "entry-row";
+      const info = doc.createElement("div");
+      const title =
+        row[`title_${lang}`] || row.title_en || row.title_ru || row.title_kk || "";
+      const desc =
+        row[`description_${lang}`] || row.description_en || row.description_ru || row.description_kk || "";
+      const catTag = doc.createElement("small");
+      catTag.textContent = t(catMap[row.category] || "account.catProjects");
+      info.append(catTag);
+      const strong = doc.createElement("strong");
+      strong.textContent = title;
+      info.append(strong);
+      if (desc) {
+        const span = doc.createElement("span");
+        span.textContent = desc;
+        info.append(span);
+      }
+      if (row.link && /^https:\/\//i.test(row.link)) {
+        const a = doc.createElement("a");
+        a.href = row.link;
+        a.textContent = row.link;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        info.append(a);
+      }
+      const delBtn = doc.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "secondary-button";
+      delBtn.textContent = t("account.deleteBtn");
+      delBtn.addEventListener("click", async () => {
+        delBtn.disabled = true;
+        try {
+          await supa.deleteMyEntry(row.id);
+          myEntries = myEntries.filter((e) => e.id !== row.id);
+          renderMyEntries();
+          entryStatusKey = "account.entryDeleted";
+          const st = doc.querySelector("#entry-status");
+          if (st) st.textContent = t(entryStatusKey);
+        } catch (err) {
+          entryStatusKey = mapErrorKey(err);
+          const st = doc.querySelector("#entry-status");
+          if (st) st.textContent = t(entryStatusKey);
+        } finally {
+          delBtn.disabled = false;
+        }
+      });
+      li.append(info, delBtn);
+      listEl.append(li);
+    });
+  }
+
+  function updateAuthPanelMode() {
+    const isReg = authMode === "register";
+    doc.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.authTab === authMode));
+    });
+    doc.querySelectorAll("[data-register-only]").forEach((el) => {
+      el.hidden = !isReg;
+    });
+    const nameInput = doc.querySelector("#auth-name");
+    if (nameInput) nameInput.required = isReg;
+    const passInput = doc.querySelector("#auth-password");
+    if (passInput) passInput.autocomplete = isReg ? "new-password" : "current-password";
+    const heading = doc.querySelector("#auth-heading");
+    if (heading) heading.textContent = t(isReg ? "account.tabRegister" : "account.tabLogin");
+    const submitBtn = doc.querySelector("#auth-submit");
+    if (submitBtn) submitBtn.textContent = t(isReg ? "account.registerBtn" : "account.loginBtn");
+  }
+
+  async function showCabinet() {
+    const authPanel = doc.querySelector("#auth-panel");
+    const cabinetPanel = doc.querySelector("#cabinet-panel");
+    if (!authPanel || !cabinetPanel || !supa) return;
+    const session = supa.getSession();
+    if (!session) {
+      authPanel.hidden = false;
+      cabinetPanel.hidden = true;
+      return;
     }
-    if (input.id === "email") {
-      return setFieldError(
-        input,
-        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val) || val.length > 254 ? "contact.requiredEmail" : ""
-      );
+    try {
+      const data = await supa.getMyAccount();
+      authPanel.hidden = true;
+      cabinetPanel.hidden = false;
+      draftProfile = data.profile || { username: session.username, display_name: session.display_name, university: true };
+      myEntries = Array.isArray(data.entries) ? data.entries : [];
+
+      const heading = doc.querySelector("#cabinet-user-heading");
+      if (heading) heading.textContent = `${draftProfile.display_name || session.display_name} (@${session.username})`;
+      const linkEl = doc.querySelector("#public-profile-link");
+      if (linkEl) {
+        const relHref = `index.html?user=${encodeURIComponent(session.username)}`;
+        const fullUrl = new URL(relHref, location.href).href;
+        linkEl.href = relHref;
+        linkEl.textContent = fullUrl;
+      }
+      fillProfileInputs();
+      renderMyEntries();
+    } catch {
+      authPanel.hidden = false;
+      cabinetPanel.hidden = true;
     }
-    return setFieldError(
-      input,
-      val.length < 10 || val.length > 1500 ? "contact.requiredMessage" : ""
-    );
+  }
+
+  function initAccountPage() {
+    if (page !== "account") return;
+    doc.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        authMode = btn.dataset.authTab;
+        authStatusKey = "";
+        const st = doc.querySelector("#auth-status");
+        if (st) st.textContent = "";
+        updateAuthPanelMode();
+      });
+    });
+
+    doc.querySelectorAll("[data-edit-lang]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        syncDraftFromInputs();
+        editLang = btn.dataset.editLang;
+        fillProfileInputs();
+      });
+    });
+
+    const authForm = doc.querySelector("#auth-form");
+    if (authForm) {
+      authForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const st = doc.querySelector("#auth-status");
+        const submitBtn = doc.querySelector("#auth-submit");
+        const nameVal = (doc.querySelector("#auth-name")?.value || "").trim();
+        const userVal = (doc.querySelector("#auth-username")?.value || "").trim().toLowerCase();
+        const passVal = doc.querySelector("#auth-password")?.value || "";
+
+        if (authMode === "register" && (nameVal.length < 2 || nameVal.length > 80)) {
+          authStatusKey = "account.errName";
+          if (st) st.textContent = t(authStatusKey);
+          return;
+        }
+        if (!/^[a-z0-9][a-z0-9_.-]{2,29}$/.test(userVal)) {
+          authStatusKey = "account.errUsername";
+          if (st) st.textContent = t(authStatusKey);
+          return;
+        }
+        if (passVal.length < 6 || passVal.length > 128) {
+          authStatusKey = "account.errPassword";
+          if (st) st.textContent = t(authStatusKey);
+          return;
+        }
+
+        if (submitBtn) submitBtn.disabled = true;
+        authStatusKey = "";
+        if (st) st.textContent = "...";
+        try {
+          if (authMode === "register") {
+            await supa.registerAccount(nameVal, userVal, passVal);
+          } else {
+            await supa.loginAccount(userVal, passVal);
+          }
+          authForm.reset();
+          await showCabinet();
+        } catch (err) {
+          authStatusKey = mapErrorKey(err);
+          if (st) st.textContent = t(authStatusKey);
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      });
+    }
+
+    const logoutBtn = doc.querySelector("#logout-btn");
+    if (logoutBtn) {
+      logoutBtn.addEventListener("click", async () => {
+        await supa.logoutAccount();
+        draftProfile = null;
+        myEntries = [];
+        await showCabinet();
+      });
+    }
+
+    const copyBtn = doc.querySelector("#copy-link-btn");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        const linkEl = doc.querySelector("#public-profile-link");
+        if (!linkEl) return;
+        try {
+          await navigator.clipboard.writeText(linkEl.textContent);
+          copyBtn.textContent = t("account.copied");
+          setTimeout(() => {
+            copyBtn.textContent = t("account.copyLink");
+          }, 2000);
+        } catch {}
+      });
+    }
+
+    const profForm = doc.querySelector("#profile-form");
+    if (profForm) {
+      profForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        syncDraftFromInputs();
+        const st = doc.querySelector("#profile-status");
+        const btn = doc.querySelector("#profile-save-btn");
+        if (!draftProfile.display_name || draftProfile.display_name.length < 2) {
+          profileStatusKey = "account.errName";
+          if (st) st.textContent = t(profileStatusKey);
+          return;
+        }
+        if (draftProfile.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(draftProfile.email)) {
+          profileStatusKey = "account.errEmail";
+          if (st) st.textContent = t(profileStatusKey);
+          return;
+        }
+        if ((draftProfile.linkedin && !/^https:\/\//i.test(draftProfile.linkedin)) ||
+            (draftProfile.github && !/^https:\/\//i.test(draftProfile.github))) {
+          profileStatusKey = "account.errLink";
+          if (st) st.textContent = t(profileStatusKey);
+          return;
+        }
+
+        if (btn) btn.disabled = true;
+        profileStatusKey = "account.saving";
+        if (st) st.textContent = t(profileStatusKey);
+        try {
+          const updated = await supa.saveMyProfile({
+            displayName: draftProfile.display_name,
+            university: draftProfile.university,
+            major_kk: draftProfile.major_kk,
+            major_ru: draftProfile.major_ru,
+            major_en: draftProfile.major_en,
+            year_kk: draftProfile.year_kk,
+            year_ru: draftProfile.year_ru,
+            year_en: draftProfile.year_en,
+            school_kk: draftProfile.school_kk,
+            school_ru: draftProfile.school_ru,
+            school_en: draftProfile.school_en,
+            plans_kk: draftProfile.plans_kk,
+            plans_ru: draftProfile.plans_ru,
+            plans_en: draftProfile.plans_en,
+            email: draftProfile.email,
+            linkedin: draftProfile.linkedin,
+            github: draftProfile.github
+          });
+          if (updated) draftProfile = updated;
+          const heading = doc.querySelector("#cabinet-user-heading");
+          if (heading) heading.textContent = `${draftProfile.display_name} (@${draftProfile.username})`;
+          profileStatusKey = "account.saved";
+          if (st) st.textContent = t(profileStatusKey);
+        } catch (err) {
+          profileStatusKey = mapErrorKey(err);
+          if (st) st.textContent = t(profileStatusKey);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+    }
+
+    const entryForm = doc.querySelector("#entry-form");
+    if (entryForm) {
+      entryForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const st = doc.querySelector("#entry-status");
+        const btn = doc.querySelector("#entry-add-btn");
+        const cat = doc.querySelector("#entry-category")?.value || "projects";
+        const titleVal = (doc.querySelector("#entry-title")?.value || "").trim();
+        const descVal = (doc.querySelector("#entry-desc")?.value || "").trim();
+        const linkVal = (doc.querySelector("#entry-link")?.value || "").trim();
+
+        if (!titleVal) {
+          entryStatusKey = "account.errTitle";
+          if (st) st.textContent = t(entryStatusKey);
+          return;
+        }
+        if (linkVal && !/^https:\/\//i.test(linkVal)) {
+          entryStatusKey = "account.errLink";
+          if (st) st.textContent = t(entryStatusKey);
+          return;
+        }
+
+        if (btn) btn.disabled = true;
+        entryStatusKey = "account.saving";
+        if (st) st.textContent = t(entryStatusKey);
+        try {
+          const payload = {
+            category: cat,
+            title_kk: editLang === "kk" ? titleVal : "",
+            title_ru: editLang === "ru" ? titleVal : "",
+            title_en: editLang === "en" ? titleVal : "",
+            description_kk: editLang === "kk" ? descVal : "",
+            description_ru: editLang === "ru" ? descVal : "",
+            description_en: editLang === "en" ? descVal : "",
+            link: linkVal
+          };
+          const created = await supa.addMyEntry(payload);
+          if (created) myEntries.push(created);
+          entryForm.reset();
+          renderMyEntries();
+          entryStatusKey = "account.entryAdded";
+          if (st) st.textContent = t(entryStatusKey);
+        } catch (err) {
+          entryStatusKey = mapErrorKey(err);
+          if (st) st.textContent = t(entryStatusKey);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+    }
+
+    updateAuthPanelMode();
+    showCabinet();
   }
 
   function applyLanguage() {
@@ -216,6 +598,7 @@
         portfolio: "portfolio.intro",
         plans: "plans.intro",
         contact: "contact.intro",
+        account: "account.intro",
         notfound: "notfound.text"
       }[page]
     );
@@ -237,15 +620,23 @@
     });
 
     updateThemeButton();
-    applyContactMode();
     storage.set("site-lang", lang);
 
-    if (form && formSubmitted) {
-      form.querySelectorAll("input,textarea").forEach(validateField);
-    }
-    if (form && formStatusKey) {
-      const statusEl = form.querySelector(".form-status");
-      if (statusEl) statusEl.textContent = t(formStatusKey);
+    if (page === "account") {
+      updateAuthPanelMode();
+      renderMyEntries();
+      if (authStatusKey) {
+        const st = doc.querySelector("#auth-status");
+        if (st) st.textContent = t(authStatusKey);
+      }
+      if (profileStatusKey) {
+        const st = doc.querySelector("#profile-status");
+        if (st) st.textContent = t(profileStatusKey);
+      }
+      if (entryStatusKey) {
+        const st = doc.querySelector("#entry-status");
+        if (st) st.textContent = t(entryStatusKey);
+      }
     }
   }
 
@@ -299,60 +690,6 @@
   const activeNav = doc.querySelector(`.nav-links [data-nav="${page}"]`);
   if (activeNav) activeNav.setAttribute("aria-current", "page");
 
-  if (form) {
-    const inputs = [...form.querySelectorAll("input,textarea")];
-    inputs.forEach((input) => {
-      input.addEventListener("blur", () => validateField(input));
-      input.addEventListener("input", () => {
-        if (formSubmitted) validateField(input);
-      });
-    });
-
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      formSubmitted = true;
-      if (!inputs.map(validateField).every(Boolean)) {
-        inputs.find((el) => el.getAttribute("aria-invalid") === "true")?.focus();
-        return;
-      }
-
-      const [name, email, message] = inputs.map((el) => el.value.trim());
-      const statusEl = form.querySelector(".form-status");
-      const submitBtn = form.querySelector("button[type='submit']");
-
-      if (supa && supa.isConfigured()) {
-        if (submitBtn) submitBtn.disabled = true;
-        formStatusKey = "contact.sending";
-        if (statusEl) statusEl.textContent = t(formStatusKey);
-        try {
-          await supa.submitContactMessage({
-            sender_name: name,
-            sender_email: email,
-            message,
-            lang
-          });
-          form.reset();
-          formSubmitted = false;
-          inputs.forEach((el) => el.setAttribute("aria-invalid", "false"));
-          formStatusKey = "contact.sent";
-          if (statusEl) statusEl.textContent = t(formStatusKey);
-        } catch {
-          formStatusKey = "contact.sendError";
-          if (statusEl) statusEl.textContent = t(formStatusKey);
-        } finally {
-          if (submitBtn) submitBtn.disabled = false;
-        }
-        return;
-      }
-
-      const subject = encodeURIComponent(`${t("contact.form")} — ${name}`);
-      const body = encodeURIComponent(`${message}\n\n${name}\n${email}`);
-      formStatusKey = "contact.draft";
-      if (statusEl) statusEl.textContent = t(formStatusKey);
-      location.href = `mailto:${site.profile.email}?subject=${subject}&body=${body}`;
-    });
-  }
-
   if (!matchMedia("(prefers-reduced-motion: reduce)").matches && "IntersectionObserver" in window) {
     root.classList.add("motion-ready");
     const observer = new IntersectionObserver(
@@ -371,7 +708,9 @@
     doc.querySelectorAll(".reveal").forEach((el) => el.classList.add("is-visible"));
   }
 
+  propagateUserParam();
   renderProfile();
   applyLanguage();
   syncFromSupabase();
+  initAccountPage();
 })();
